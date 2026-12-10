@@ -87,8 +87,8 @@ local UNLOAD_RADIUS = tractorbeamDefs.UNLOAD_RADIUS or 32 -- elmos XZ; transport
 local CMD_AREA_LOAD = GameCMD.TRANSPORT_AREA_LOAD
 local CMD_LOAD_UNIT = GameCMD.TRANSPORT_LOAD_UNIT
 local CMD_LOAD_WAIT = GameCMD.TRANSPORT_LOAD_WAIT
-local CMD_UNLOAD_UNIT = GameCMD.CUSTOM_UNLOAD_UNIT
-local CMD_UNLOAD_ALL = GameCMD.CUSTOM_UNLOAD_ALL
+local CMD_UNLOAD_UNIT = GameCMD.TRANSPORT_UNLOAD_UNIT
+local CMD_UNLOAD_ALL = GameCMD.TRANSPORT_UNLOAD_ALL
 local UNLOAD_POSITION_CHECK_INTERVAL = 30
 local MAX_UNLOAD_SEARCH_RADIUS = 512
 local CACHED_CYLINDER_UNITS_LIFESPAN = 1 -- frames
@@ -1558,8 +1558,9 @@ function gadget:Initialize()
 	end
 	spSetCustomCommandDrawData(CMD_AREA_LOAD, CMD.LOAD_UNITS, { 0.6, 0.6, 1, 0.5 }, true)
 	spSetCustomCommandDrawData(CMD_LOAD_UNIT, CMD.LOAD_UNITS, { 0.6, 0.6, 1, 0.5 }, true)
-	spSetCustomCommandDrawData(CMD_UNLOAD_UNIT, CMD.UNLOAD_UNITS, { 0.6, 0.6, 1, 0.5 }, true)
-	spSetCustomCommandDrawData(CMD_UNLOAD_ALL, CMD.UNLOAD_UNITS, { 0.6, 0.6, 1, 0.5 }, true)
+	-- no area circle: the engine reads param 4 as a radius, and here it is a unit ID or a coordinate
+	spSetCustomCommandDrawData(CMD_UNLOAD_UNIT, CMD.UNLOAD_UNITS, { 1, 0.8, 0, 0.5 }, false)
+	spSetCustomCommandDrawData(CMD_UNLOAD_ALL, CMD.UNLOAD_UNITS, { 1, 0.8, 0, 0.5 }, false)
 	gadgetHandler:RegisterAllowCommand(CMD.LOAD_UNITS)
 	gadgetHandler:RegisterAllowCommand(CMD.LOAD_ONTO)
 	gadgetHandler:RegisterAllowCommand(CMD.UNLOAD_UNIT)
@@ -1900,7 +1901,28 @@ function gadget:AllowCommand(
 		return true
 	end
 
-	if customTransportUnload[unitDefID] and (cmdID == CMD.UNLOAD_UNIT or cmdID == CMD.UNLOAD_UNITS) then
+	local isCustomUnload = cmdID == CMD_UNLOAD_UNIT or cmdID == CMD_UNLOAD_ALL
+	if
+		customTransportUnload[unitDefID] and (isCustomUnload or cmdID == CMD.UNLOAD_UNIT or cmdID == CMD.UNLOAD_UNITS)
+	then
+		-- our own reissues and replacements, and a drop that already carries its original point (6 or 8 params)
+		if isCustomUnload and (snappingUnload[unitID] or replacingUnload[unitID] or #cmdParams >= 6) then
+			return true
+		end
+		if not isCustomUnload then
+			-- every tractor beam unload should come as TRANSPORT_UNLOAD_UNIT / TRANSPORT_UNLOAD_ALL: report this
+			spEcho(
+				("[TRACTOR UNLOAD BUG] engine %s given to tractor transport %d (player %s, fromLua %s, fromSynced %s, fromInsert %s, params %s): a widget or gadget still uses the engine unload command, please report"):format(
+					cmdID == CMD.UNLOAD_UNIT and "UNLOAD_UNIT" or "UNLOAD_UNITS",
+					unitID,
+					tostring(playerID),
+					tostring(fromLua),
+					tostring(fromSynced),
+					tostring(fromInsert),
+					table.concat(cmdParams, ",")
+				)
+			)
+		end
 		local x, y, z = cmdParams[1], cmdParams[2], cmdParams[3]
 		if not x or not y or not z then
 			spEcho("Error: invalid unload position for transporter " .. unitID)
