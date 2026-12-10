@@ -90,10 +90,15 @@ local isFactory = {} ---@type table<integer, true>
 local isImmobile = {} ---@type table<integer, boolean> these land on the build grid, facing a cardinal direction
 local defHalfX, defHalfZ = {}, {} ---@type table<integer, number>, table<integer, number>
 local defRadius = {} ---@type table<integer, number>
+local defHeight = {} ---@type table<integer, number>
+local isFloating = {} ---@type table<integer, boolean> hover and ship passengers are set down at the water surface
 local maxFactoryHalf, maxRadius = 0, 0 ---@type number, number
 for unitDefID, ud in pairs(UnitDefs) do
 	isImmobile[unitDefID] = ud.speed == 0
 	defRadius[unitDefID] = ud.radius
+	defHeight[unitDefID] = ud.height or 0
+	local moveFamily = ud.moveDef and ud.moveDef.family
+	isFloating[unitDefID] = moveFamily == "hover" or moveFamily == "ship"
 	maxRadius = mathMax(maxRadius, ud.radius)
 	defHalfX[unitDefID] = ud.xsize * Game.squareSize * 0.5
 	defHalfZ[unitDefID] = ud.zsize * Game.squareSize * 0.5
@@ -891,6 +896,17 @@ local function finishDrop()
 	end
 end
 
+-- the engine discards a named unload the transport cannot reach: a ground passenger set down in water deeper than
+-- it is tall. Without the passenger the order skips that check and the gadget handles the drop.
+---@return integer? passengerID
+local function engineAcceptedPassenger(passengerID, x, z)
+	local defID = passengerID and spGetUnitDefID(passengerID)
+	if defID and not (isImmobile[defID] or isFloating[defID]) and spGetGroundHeight(x, z) + defHeight[defID] < 0 then
+		return nil
+	end
+	return passengerID
+end
+
 ---@param p UnloadPlan
 ---@param insertAt integer? queue position the drops go in at, the orders behind them kept
 local function issuePlan(p, options, insertAt)
@@ -912,14 +928,14 @@ local function issuePlan(p, options, insertAt)
 	for i = 1, #p.pads do
 		local pad = p.pads[i]
 		local x, y, z = pad.orderX or pad.x, pad.orderY or pad.y, pad.orderZ or pad.z
-		give(pad.transportID, { x, y, z, pad.passengerID, p.place and p.facing or nil })
+		give(pad.transportID, { x, y, z, engineAcceptedPassenger(pad.passengerID, x, z), p.place and p.facing or nil })
 		rememberIssued(pad)
 	end
 	-- no free spot found here: hand the raw point to the gadget, which searches with everything it knows
 	for i = 1, #p.failed do
 		local entry = p.failed[i]
 		local x, z = entry.x or p.cx, entry.z or p.cz
-		give(entry.unitID, { x, spGetGroundHeight(x, z), z, entry.passengerID })
+		give(entry.unitID, { x, spGetGroundHeight(x, z), z, engineAcceptedPassenger(entry.passengerID, x, z) })
 	end
 	finishDrop()
 end
