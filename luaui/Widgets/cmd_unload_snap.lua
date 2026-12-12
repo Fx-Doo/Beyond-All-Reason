@@ -171,6 +171,7 @@ end
 ---@field orderY number?
 ---@field orderZ number?
 ---@field fits boolean? a building's spot is free
+---@field uncertainty "empty"|"pending"? no known passenger, or a passenger not yet aboard
 
 ---@class UnloadEntry
 ---@field unitID integer
@@ -791,6 +792,7 @@ local function addNamedPad(p, transportID, passengerID, x, z, reserved, budget)
 		y = py,
 		z = pz,
 		passengerID = passengerID,
+		uncertainty = spGetUnitTransporter(passengerID) ~= transportID and "pending" or nil,
 		hx = hx,
 		hz = hz,
 		spots = {},
@@ -818,6 +820,14 @@ end
 local function addCargoPad(p, transportID, padDefID, x, z, reserved, budget)
 	local px, py, pz, left = findPadSpot(padDefID, x, z, reserved, budget)
 	if px and py and pz then
+		local cargo = cargoOf(transportID, p.shift)
+		local uncertainty = #cargo == 0 and "empty" or nil
+		for i = 1, #cargo do
+			if spGetUnitTransporter(cargo[i]) ~= transportID then
+				uncertainty = "pending"
+				break
+			end
+		end
 		---@type UnloadPad
 		local pad = {
 			transportID = transportID,
@@ -825,6 +835,7 @@ local function addCargoPad(p, transportID, padDefID, x, z, reserved, budget)
 			x = px,
 			y = py,
 			z = pz,
+			uncertainty = uncertainty,
 			spots = landingSpots(transportID, spGetUnitIsTransporting(transportID) or {}, px, pz),
 		}
 		p.pads[#p.pads + 1] = pad
@@ -1615,6 +1626,17 @@ local function drawBrackets(pad, width, alpha)
 	drawLines(bracketVertices, width, alpha, pad.x, pad.z, pad.hx or hx, pad.hz or hz)
 end
 
+---@param pad UnloadPad
+local function drawPreviewBrackets(pad)
+	local hx, hz = footprintHalf(pad.padDefID, pad.facing)
+	if pad.uncertainty then
+		local green = pad.uncertainty == "pending" and 0.45 or 0.15
+		drawLinesColored(bracketVertices, 2, 1, green, 0, 0.85, pad.x, pad.z, pad.hx or hx, pad.hz or hz)
+	else
+		drawBrackets(pad, 2, 0.85)
+	end
+end
+
 -- a building placed like a build order: green where it can go, red where it cannot (blueprint colours)
 local function drawFootprint(defID, x, z, placeable, facing)
 	local hx, hz = footprintHalf(defID, facing)
@@ -1642,7 +1664,7 @@ local function drawPlan(p)
 				drawLines(dashVertices, 1.5, 0.4, tx, ty, tz, p.cx, cursorY, p.cz)
 			end
 		else
-			drawBrackets(pad, 2, 0.85)
+			drawPreviewBrackets(pad)
 			if tx and not lined[pad.transportID] then
 				lined[pad.transportID] = true
 				drawLines(dashVertices, 1.5, 0.4, tx, ty, tz, pad.x, groundY(pad.x, pad.z), pad.z)
