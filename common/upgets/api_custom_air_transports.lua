@@ -73,6 +73,8 @@ local cachedUnitSizes = {} -- unitDefID -> size, cached for performance
 -- function TransportAPI.GetPassengerSize(...)            -- Return seat cost of a unit: customParams.nseats, else by mass
 -- function TransportAPI.GetPassengerSizeForDef(...)      -- Same, for a unit def (build menu, stats)
 -- function TransportAPI.IsTractorTransport(...)          -- Return true if the unit is a tractor beam transport
+-- function TransportAPI.GetLoadingUnits(...)             -- Return the units flying in with the load animation
+-- function TransportAPI.GetBoardedCargo(...)             -- Return carried units plus the ones flying in
 -- function TransportAPI.GetExpectedCargo(...)            -- Return carried units plus the units claimed or still queued to load
 -- function TransportAPI.GetClaimedUnits(...)             -- Return the units a transporter has claimed (area load or queued loads)
 -- function TransportAPI.GetUnloadPadType(...)            -- Return unload pad defID for a given transporter and optional passenger
@@ -84,6 +86,38 @@ local cachedUnitSizes = {} -- unitDefID -> size, cached for performance
 -- function TransportAPI.EnablePassenger(...)             -- Restore build range and weapons after transport
 -- function TransportAPI.DisablePassenger(...)            -- Remove build range and weapons during transport
 -- function TransportAPI.CalculateTransporterSpeed(...)   -- Return speed multiplier based on cargo weight and mode settings
+
+
+function TransportAPI.GetUnitTransporter(passengerID)
+	if not TransportAPI.IsTractorTransport(passengerID) then
+		return spEcho("TransportAPI ERROR: Unit "..passengerID.." is not a tractor transport")
+	end
+	local transporterID = tonumber(Spring.GetUnitRulesParam(passengerID, "transporterID") or 0) -- do rules persist as numbers?
+	if transporterID and transporterID ~= 0 then
+		return transporterID
+	end
+	return nil
+end
+
+---@param passengerID UnitID
+---@return table<number slot, table{passengerID: UnitID, state: number}> cargoIDs
+-- state = 1 -> inLoadAnimation
+-- state = 2 -> inTransport
+-- state = 3 -> inUnloadAnimation -- TBD if unloadAnimation should be considered unloaded entirely; depends on how commands and queues should behave ++
+function TransportAPI.GetUnitIsTransporting(transporterID)
+	local cargo = Spring.GetUnitRulesParam(transporterID, "transporterCurrentCargo") or ""
+	local cargoIDs = {}
+	for thisSlotString in string.gmatch(cargo, SLOT_SEPARATOR) do
+		local thisSlotData = {}
+		for value in string.gmatch(thisSlotString, DATA_SEPARATOR) do
+			table.insert(thisSlotData, tonumber(value))
+		end
+		if #thisSlotData > 0 then
+			cargoIDs[thisSlotData[1]] = { passengerID = thisSlotData[2], state = thisSlotData[3]}
+		end
+	end
+	return cargoIDs
+end
 
 ---@param passengers UnitID[]|nil
 ---@return boolean hasAmphibCargo
@@ -247,6 +281,47 @@ function TransportAPI.GetClaimedUnits(transporterID)
 	return list
 end
 
+-- will be superseeded by a more detailed cargo tracking system that includes passengerID and state
+---@param transporterID UnitID
+---@return UnitID[] passengerIDs units flying in with the load animation: no longer claimed, not carried until attached
+function TransportAPI.GetLoadingUnits(transporterID)
+	local list = {}
+	local text = spGetUnitRulesParam(transporterID, "transporterLoadingUnits")
+	if type(text) == "string" then
+		for id in text:gmatch("%d+") do
+			local passengerID = tonumber(id) --[[@as UnitID]]
+			if spValidUnitID(passengerID) and spGetUnitRulesParam(passengerID, "inLoadAnim") == transporterID then
+				list[#list + 1] = passengerID
+			end
+		end
+	end
+	return list
+end
+
+
+-- will be superseeded by a more detailed cargo tracking system that includes passengerID and state
+---@param transporterID UnitID
+---@return UnitID[] passengerIDs the units aboard plus the ones flying in
+function TransportAPI.GetBoardedCargo(transporterID)
+	local cargo = {}
+	local carried = spGetUnitIsTransporting(transporterID) or {}
+	for i = 1, #carried do
+		cargo[#cargo + 1] = carried[i]
+	end
+	local listed = {} ---@type table<UnitID, true>
+	for i = 1, #cargo do
+		listed[cargo[i]] = true
+	end
+	local loading = TransportAPI.GetLoadingUnits(transporterID)
+	for i = 1, #loading do
+		if not listed[loading[i]] then
+			cargo[#cargo + 1] = loading[i]
+		end
+	end
+	return cargo
+end
+
+-- will be updated with the more detailed cargo tracking system that includes passengerID and state
 ---@param transporterID UnitID
 ---@return UnitID[] passengerIDs carried units plus the units queued to load, and the claimed ones
 function TransportAPI.GetExpectedCargo(transporterID)
@@ -258,16 +333,20 @@ function TransportAPI.GetExpectedCargo(transporterID)
 	local claimed = TransportAPI.GetClaimedUnits(transporterID)
 	for i = 1, #claimed do
 		if not listed[claimed[i]] then
+			listed[claimed[i]] = true
 			cargo[#cargo + 1] = claimed[i]
 		end
 	end
-	local carried = spGetUnitIsTransporting(transporterID) or {}
-	for i = 1, #carried do
-		cargo[#cargo + 1] = carried[i]
+	local boarded = TransportAPI.GetBoardedCargo(transporterID)
+	for i = 1, #boarded do
+		if not listed[boarded[i]] then
+			cargo[#cargo + 1] = boarded[i]
+		end
 	end
 	return cargo
 end
 
+-- will be updated with the more detailed cargo tracking system that includes passengerID and state
 ---@param transporterID UnitID
 ---@return number change relative to transporterUsedSeats, negative when a queued drop frees seats
 function TransportAPI.GetPendingSeats(transporterID)
@@ -331,6 +410,7 @@ end
 ---@param queued boolean|nil the unload goes behind the current queue: count queued loads as cargo (ignored with a passengerID)
 ---@return number|nil padTypeDefID the whole cargo's pad, or with a passengerID one sized for that passenger's seats
 function TransportAPI.GetUnloadPadType(transporterID, passengerID, queued)
+	Spring.Echo("GetUnloadPadType called with transporterID:", transporterID, "passengerID:", passengerID, "queued:", queued)
 	local transporterSeats = spGetUnitRulesParam(transporterID, "transporterSeats") -- set by CargoHandler
 	if not transporterSeats then
 		spEcho(
@@ -342,10 +422,13 @@ function TransportAPI.GetUnloadPadType(transporterID, passengerID, queued)
 	end
 	local passengers = passengerID and { passengerID }
 		or (queued and TransportAPI.GetExpectedCargo(transporterID))
-		or spGetUnitIsTransporting(transporterID)
+		or TransportAPI.GetBoardedCargo(transporterID)
 	-- nothing aboard: the amphibious pad, so an empty transport shows where it could set down any cargo
 	local noCargo = not passengers or #passengers == 0
 	local suffix = (noCargo or TransportAPI.HasAmphibCargo(passengers)) and "_amphib" or ""
+	if suffix == "_amphib" then
+		Spring.Echo("Using amphibious pad")
+	end
 	local padSize = passengerID and SEATS_TO_PAD_SIZE[TransportAPI.GetPassengerSize(passengerID)]
 		or SEATS_TO_PAD_SIZE[transporterSeats]
 		or 10
@@ -354,6 +437,7 @@ function TransportAPI.GetUnloadPadType(transporterID, passengerID, queued)
 	return pad.id
 end
 
+-- needs to be minused by the currently unloaded passengers' seats
 ---@param transporterID UnitID
 ---@param passengerID UnitID
 ---@param queuedSize number? seats already owed to other passengers
@@ -375,6 +459,7 @@ function TransportAPI.CanPassengerFitInTransporter(transporterID, passengerID, q
 	return foundSlot
 end
 
+-- needs to be minused by the currently unloaded passengers' seats
 ---@param transporterID UnitID
 ---@param queuedSize number
 ---@return boolean isFull

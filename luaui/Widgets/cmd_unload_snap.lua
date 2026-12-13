@@ -247,7 +247,7 @@ end
 ---@param unitID integer
 ---@return integer[]
 local function carriedOf(unitID)
-	local carried = spGetUnitIsTransporting(unitID) or {}
+	local carried = TransportAPI.GetBoardedCargo(unitID)
 	local kept = {}
 	for i = 1, #carried do
 		if spGetUnitRulesParam(carried[i], "inUnloadAnim") ~= 1 then

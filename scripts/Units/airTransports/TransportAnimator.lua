@@ -46,6 +46,7 @@ local heightOffsetMult ---@type number
 local radiusOffsetMult ---@type number
 local progress ---@type table<integer, number>
 local beamsBySlotID = {}
+local loadingIDs = {} ---@type table<integer, true> passengers in their load animation, not attached yet
 
 local cachedFrame = -1
 local currentTransporterPosX, currentTransporterPosY, currentTransporterPosZ, currentTransporterRotX, currentTransporterRotY, currentTransporterRotZ
@@ -60,6 +61,18 @@ local currentTransporterPosX, currentTransporterPosY, currentTransporterPosZ, cu
 -- local function callScript(...)              -- Call a function of the passenger's LUS or COB script, if it has it
 -- local function callUnitScriptOnLoad(...)    -- Call BeingLoaded/StopMoving on the passenger's unit script
 -- local function callUnitScriptOnUnload(...)  -- Call BeingUnloaded/StartMoving on the passenger's unit script
+
+-- read by the unload preview: a unit flying in is no longer claimed nor queued, and not carried until it attaches
+---@param passengerID integer
+---@param loading boolean
+local function setLoading(passengerID, loading)
+	loadingIDs[passengerID] = loading or nil
+	local ids = {}
+	for id in pairs(loadingIDs) do
+		ids[#ids + 1] = id
+	end
+	spSetUnitRulesParam(transporterID, "transporterLoadingUnits", table.concat(ids, ","), ALLIED_READ)
+end
 
 -- @param  a  number  angle in radians (any range)
 -- @return    number  angle in (-pi, pi]
@@ -286,6 +299,7 @@ function TransportAnimator.Load(passengerData, doAnim)
 	TransportAPI.DisablePassenger(passengerData.id)
 	CargoHandler.BeginLoading(cargo)
 	spSetUnitRulesParam(passengerData.id, "inLoadAnim", transporterID, ALLIED_READ)
+	setLoading(passengerData.id, true)
 
 	local passengerPosX, passengerPosY, passengerPosZ = spGetUnitPosition(passengerData.id)
 	---@cast passengerPosX -?
@@ -371,6 +385,7 @@ function TransportAnimator.Load(passengerData, doAnim)
 	TransportAPI.EnablePassenger(passengerData.id)
 
 	spSetUnitRulesParam(passengerData.id, "inLoadAnim", 0, ALLIED_READ)
+	setLoading(passengerData.id, false)
 	CargoHandler.EndLoading(cargo)
 end
 
