@@ -242,19 +242,6 @@ local function unloadMode()
 	return TransportUI.commandMode(UNLOAD_COMMANDS)
 end
 
--- mirrors the gadget: an empty transport with exactly one load queued keeps it on an unshifted unload
-local function keepsQueuedLoads(unitID, shift)
-	if shift then
-		return true
-	end
-	local carried = spGetUnitIsTransporting(unitID)
-	if carried and #carried > 0 then
-		return false
-	end
-	local queue = spGetUnitCommands(unitID, 2)
-	return queue ~= nil and #queue == 1 and LOAD_COMMANDS[queue[1].id] == true
-end
-
 -- the passengers still to be set down: one in its unload animation is already on its way, though the transport keeps
 -- its seat (and canLoad down) until the animation ends
 ---@param unitID integer
@@ -290,7 +277,7 @@ end
 ---@param unitID integer
 ---@param shift boolean?
 local function unloadsNothing(unitID, shift)
-	if not (shift and keepsQueuedLoads(unitID, shift)) then
+	if not shift then
 		return false
 	end
 	local used = spGetUnitRulesParam(unitID, "transporterUsedSeats") or 0 --[[@as number]]
@@ -305,10 +292,10 @@ local function cargoOf(unitID, shift)
 	if unloadsNothing(unitID, shift) then
 		return {}
 	end
-	if not keepsQueuedLoads(unitID, shift) then
+	if not shift then
 		return carriedOf(unitID)
 	end
-	local expected = TransportAPI.GetExpectedCargo(unitID, not shift)
+	local expected = TransportAPI.GetExpectedCargo(unitID)
 	local kept = {}
 	for i = 1, #expected do
 		if spGetUnitRulesParam(expected[i], "inUnloadAnim") ~= 1 then
@@ -681,7 +668,7 @@ end
 ---@param shift boolean?
 ---@return integer?
 local function unloadPadType(unitID, shift)
-	local padDefID = TransportAPI.GetUnloadPadType(unitID, nil, keepsQueuedLoads(unitID, shift), not shift) ---@type integer?
+	local padDefID = TransportAPI.GetUnloadPadType(unitID, nil, shift) ---@type integer?
 	if padDefID and unloadsNothing(unitID, shift) then
 		local amphib = UnitDefNames[UnitDefs[padDefID].name .. "_amphib"]
 		return amphib and amphib.id or padDefID
