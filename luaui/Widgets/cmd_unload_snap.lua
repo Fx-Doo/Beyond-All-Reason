@@ -77,8 +77,12 @@ local spGetBuildFacing = Spring.GetBuildFacing
 local spGetGameFrame = Spring.GetGameFrame
 local spGetTimer = Spring.GetTimer
 local spDiffTimers = Spring.DiffTimers
+local spGetUnitSensorRadius = Spring.GetUnitSensorRadius
+local spGetUnitTeam = Spring.GetUnitTeam
+local spClosestBuildPos = Spring.ClosestBuildPos
 
 local mathAbs = math.abs
+local mathCeil = math.ceil
 local mathFloor = math.floor
 local mathMax = math.max
 local mathMin = math.min
@@ -100,12 +104,21 @@ local isImmobile = {} ---@type table<integer, boolean> these land on the build g
 local defHalfX, defHalfZ = {}, {} ---@type table<integer, number>, table<integer, number>
 local defRadius = {} ---@type table<integer, number>
 local maxRadius = 0 ---@type number
+local maxStructureFootprint = 0 ---@type number
 for unitDefID, ud in pairs(UnitDefs) do
 	isImmobile[unitDefID] = ud.speed == 0
 	defRadius[unitDefID] = ud.radius
 	maxRadius = mathMax(maxRadius, ud.radius)
 	defHalfX[unitDefID] = ud.xsize * Game.squareSize * 0.5
 	defHalfZ[unitDefID] = ud.zsize * Game.squareSize * 0.5
+	-- as the gadget counts it, for the radius it snaps within
+	if
+		(ud.isBuilding or ud.isFactory)
+		and not ud.customParams.not_counted
+		and ud.name:sub(1, 10) ~= "unloadsize"
+	then
+		maxStructureFootprint = mathMax(maxStructureFootprint, ud.xsize, ud.zsize)
+	end
 end
 
 -- build squares around the target, nearest first
@@ -136,6 +149,7 @@ end
 ---@field z number
 ---@field hx number
 ---@field hz number
+---@field queued boolean? a pad already in the selection's queues
 
 ---@class UnloadSpot
 ---@field defID integer
@@ -171,7 +185,9 @@ end
 ---@field unitID integer
 ---@field padDefID integer
 ---@field passengerID integer?
+---@field cargo integer[]?
 ---@field hasCargo boolean?
+---@field rank integer? 1 certain, 2 pending, 3 nothing known: the order of the pads
 ---@field dist number?
 ---@field x number? the point asked for, when not the plan's
 ---@field z number?
@@ -189,7 +205,10 @@ end
 ---@field area boolean? made for an area being dragged
 ---@field pads UnloadPad[]
 ---@field failed UnloadEntry[] transports that found no spot
-
+---@field chosen UnloadEntry[]? the transports of a cargo plan, in the order they took their pads
+---@field signature string? what the cargo plan was made from: while it holds, only the pads' spots need a check
+---@field cursors table<string, integer>? per search start and pad type, the search offset the last cargo pad came from
+---@field start { x: number, z: number }|false|nil where a cargo plan's searches start, snapped for its biggest pad; false when there is none, nil when each transport snaps for itself
 ---@class CargoOffset
 ---@field id integer
 ---@field defID integer
@@ -209,6 +228,7 @@ local press ---@type { notified: boolean?, formation: boolean?, otherOwner: bool
 local drop ---@type { [1]: integer, [2]: integer }? transportID, passengerID picked in the info panel
 local dropPlaced = false -- disarm after a single drop
 local rearmDrop = false -- re-arm after a click on a blocked building spot
+local rearmUnload = false -- re-arm the unload command after a click that found no pad for any transport
 local lineReserve ---@type UnloadRect[]? pads already handed out along the line custom formations is giving
 local areaDrag ---@type { cx: number, cz: number, reach: number? }? where an area unload drag started, and how far a click there reaches
 local testCache, testCacheFrame = {}, -math.huge ---@type table<number, table<number, table<number, boolean>>>, number
@@ -222,15 +242,80 @@ local function unloadMode()
 	return TransportUI.commandMode(UNLOAD_COMMANDS)
 end
 
+-- mirrors the gadget: an empty transport with exactly one load queued keeps it on an unshifted unload
+local function keepsQueuedLoads(unitID, shift)
+	if shift then
+		return true
+	end
+	local carried = spGetUnitIsTransporting(unitID)
+	if carried and #carried > 0 then
+		return false
+	end
+	local queue = spGetUnitCommands(unitID, 2)
+	return queue ~= nil and #queue == 1 and LOAD_COMMANDS[queue[1].id] == true
+end
+
+-- the passengers still to be set down: one in its unload animation is already on its way, though the transport keeps
+-- its seat (and canLoad down) until the animation ends
+---@param unitID integer
+---@return integer[]
+local function carriedOf(unitID)
+	local carried = spGetUnitIsTransporting(unitID) or {}
+	local kept = {}
+	for i = 1, #carried do
+		if spGetUnitRulesParam(carried[i], "inUnloadAnim") ~= 1 then
+			kept[#kept + 1] = carried[i]
+		end
+	end
+	return kept
+end
+
+-- the seats the cargo still to be set down takes: the used seats count the passengers in their unload animation too
+---@param unitID integer
+---@return number
+local function seatsAboard(unitID)
+	local used = spGetUnitRulesParam(unitID, "transporterUsedSeats") or 0 --[[@as number]]
+	if spGetUnitRulesParam(unitID, "canLoad") ~= 0 then
+		return used
+	end
+	local seats = 0
+	local carried = carriedOf(unitID)
+	for i = 1, #carried do
+		seats = seats + TransportAPI.GetPassengerSize(carried[i])
+	end
+	return seats
+end
+
+-- behind the queue, when its own orders already leave the transport with no seat taken: the unload sets nothing down
+---@param unitID integer
+---@param shift boolean?
+local function unloadsNothing(unitID, shift)
+	if not (shift and keepsQueuedLoads(unitID, shift)) then
+		return false
+	end
+	local used = spGetUnitRulesParam(unitID, "transporterUsedSeats") or 0 --[[@as number]]
+	return used + TransportAPI.GetPendingSeats(unitID) <= 0
+end
+
 -- the passengers an unload sets down: those aboard and, behind the queue, the ones claimed or queued to load
 ---@param unitID integer
 ---@param shift boolean?
 ---@return integer[]
 local function cargoOf(unitID, shift)
-	if shift then
-		return TransportAPI.GetExpectedCargo(unitID)
+	if unloadsNothing(unitID, shift) then
+		return {}
 	end
-	return spGetUnitIsTransporting(unitID) or {}
+	if not keepsQueuedLoads(unitID, shift) then
+		return carriedOf(unitID)
+	end
+	local expected = TransportAPI.GetExpectedCargo(unitID, not shift)
+	local kept = {}
+	for i = 1, #expected do
+		if spGetUnitRulesParam(expected[i], "inUnloadAnim") ~= 1 then
+			kept[#kept + 1] = expected[i]
+		end
+	end
+	return kept
 end
 
 local function isCarrying(transportID, passengerID)
@@ -310,8 +395,22 @@ local function queuedRects()
 	local rects = {}
 	for i = 1, #queuedPads do
 		rects[i] = padRect(queuedPads[i])
+		rects[i].queued = true
 	end
 	return rects
+end
+
+-- a fallback pad is no unload: it snaps around the aimed point, not away from the unloads the selection has queued
+---@param reserved UnloadRect[]
+---@return UnloadRect[]
+local function withoutQueued(reserved)
+	local kept = {}
+	for i = 1, #reserved do
+		if not reserved[i].queued then
+			kept[#kept + 1] = reserved[i]
+		end
+	end
+	return kept
 end
 
 -- a spot the gadget keeps as it is: free or only units in the way, with no feature.
@@ -347,11 +446,12 @@ end
 ---@param keepX number? room to keep clear of the reserved spots, the pad's own size when nil
 ---@param keepZ number?
 ---@param overlap number? share of a pad's width it may overlap the reserved ones
----@return number? x, number? y, number? z, number budget
-local function findPadSpot(padDefID, cx, cz, reserved, budget, ignore, keepX, keepZ, overlap)
+---@param from integer? the search offset to start at, when the ones before it are known to be taken
+---@return number? x, number? y, number? z, number budget, integer? index of the offset the spot came from
+local function findPadSpot(padDefID, cx, cz, reserved, budget, ignore, keepX, keepZ, overlap, from)
 	local hx, hz = defHalfX[padDefID], defHalfZ[padDefID]
 	keepX, keepZ = keepX or hx, keepZ or hz
-	for i = 1, #searchOffsets do
+	for i = from or 1, #searchOffsets do
 		if budget <= 0 then
 			break
 		end
@@ -362,12 +462,100 @@ local function findPadSpot(padDefID, cx, cz, reserved, budget, ignore, keepX, ke
 				budget = budget - 1
 				local free = spotFree(padDefID, bx, by, bz, 0)
 				if free and (not ignore or standingClear(bx, by, bz, ignore)) then
-					return bx, by, bz, budget
+					return bx, by, bz, budget, i
 				end
 			end
 		end
 	end
-	return nil, nil, nil, budget
+	return nil, nil, nil, budget, nil
+end
+
+-- the gadget's snap: the nearest spot ClosestBuildPos gives, within what the transports can see. A negative
+-- minDistance keeps the result within the line of sight; none means the gadget would not take a drop here either.
+-- With several transports the spot has to suit all: the biggest pad, and the smallest sight.
+---@param transports integer[]
+---@param padDefID integer the biggest pad of them
+---@return number? x, number? z
+local function losSafeSpot(transports, padDefID, x, z)
+	local radius, teamID = SEARCH_RADIUS, nil ---@type number, integer?
+	for i = 1, #transports do
+		teamID = teamID or spGetUnitTeam(transports[i])
+	end
+	if not teamID or radius < Game.buildSquareSize then
+		return nil
+	end
+	local def = UnitDefs[padDefID]
+	local minDistance = -mathCeil(mathMax(def.xsize, def.zsize) / 2) - 2
+	local nx, _, nz = spClosestBuildPos(teamID, padDefID, x, spGetGroundHeight(x, z), z, radius, minDistance, 0)
+	if not nx or nx < 0 then
+		return nil
+	end
+	return nx, nz
+end
+
+-- the start of a cargo plan's searches: the snap of the aimed point for the biggest pad among the chosen transports
+---@param chosen UnloadEntry[]
+---@return { x: number, z: number }|false start false when there is none
+local function snapStart(chosen, x, z)
+	local transports, biggest = {}, nil ---@type integer[], integer?
+	for i = 1, #chosen do
+		local padDefID = chosen[i].padDefID
+		transports[i] = chosen[i].unitID
+		if
+			not biggest
+			or defHalfX[padDefID] > defHalfX[biggest]
+			or (defHalfX[padDefID] == defHalfX[biggest] and defHalfZ[padDefID] > defHalfZ[biggest])
+		then
+			biggest = padDefID
+		end
+	end
+	local sx, sz
+	if biggest then
+		sx, sz = losSafeSpot(transports, biggest, x, z)
+	end
+	return sx and sz and { x = sx, z = sz } or false
+end
+
+-- findPadSpot from the start the plan snapped, or this transport's own snap of the point when the plan has none;
+-- nothing when there is no spot to start from, and then no order is given.
+-- cursors: where the last search of the same pad type, start and kind of blockers ended. The reserved pads only
+-- grow and the ground does not change, so every offset before it is taken for the next one as well. Only for searches
+-- with no ignore list: what stands in the way differs per transport there.
+---@param start { x: number, z: number }|false|nil
+---@param cursors table<string, integer>?
+---@param kind string? tells apart searches that block on different pads
+---@return number? x, number? y, number? z, number budget
+local function findUnloadSpot(
+	transportID,
+	padDefID,
+	cx,
+	cz,
+	reserved,
+	budget,
+	ignore,
+	keepX,
+	keepZ,
+	overlap,
+	start,
+	cursors,
+	kind
+)
+	local sx, sz
+	if start == nil then
+		sx, sz = losSafeSpot({ transportID }, padDefID, cx, cz)
+	elseif start then
+		sx, sz = start.x, start.z
+	end
+	if not (sx and sz) then
+		return nil, nil, nil, budget
+	end
+	local key = cursors and padDefID .. ":" .. mathFloor(sx) .. ":" .. mathFloor(sz) .. ":" .. (kind or "")
+	local px, py, pz, left, index =
+		findPadSpot(padDefID, sx, sz, reserved, budget, ignore, keepX, keepZ, overlap, key and cursors[key])
+	if key and index then
+		cursors[key] = index
+	end
+	return px, py, pz, left
 end
 
 ---@param pad QueuedPad
@@ -483,8 +671,28 @@ end
 -- units flying in are counted in the used seats before they are aboard, whatever the shift: they are set down
 -- after the animation. Claimed or queued ones are in the expected cargo, which only a queued unload waits for.
 ---@param unitID integer
-local function hasCargoAboard(unitID)
-	return (spGetUnitRulesParam(unitID, "transporterUsedSeats") or 0) > 0
+---@param shift boolean?
+local function hasCargoAboard(unitID, shift)
+	return seatsAboard(unitID) > 0 and not unloadsNothing(unitID, shift)
+end
+
+-- the pad type of what an unload sets down; a transport with nothing to unload gets the amphibious fallback pad
+---@param unitID integer
+---@param shift boolean?
+---@return integer?
+local function unloadPadType(unitID, shift)
+	local padDefID = TransportAPI.GetUnloadPadType(unitID, nil, keepsQueuedLoads(unitID, shift), not shift) ---@type integer?
+	if padDefID and unloadsNothing(unitID, shift) then
+		local amphib = UnitDefNames[UnitDefs[padDefID].name .. "_amphib"]
+		return amphib and amphib.id or padDefID
+	end
+	return padDefID
+end
+
+-- aboard, or flying in with the load animation: either way it is certain to be set down
+local function isBoarded(passengerID, transportID)
+	return spGetUnitTransporter(passengerID) == transportID
+		or spGetUnitRulesParam(passengerID, "inLoadAnim") == transportID
 end
 
 -- what each transport would set down, and which of them count: those with cargo, claims or units flying in. The empty
@@ -504,12 +712,12 @@ local function unloadCandidates(transports, shift)
 	for i = 1, #transports do
 		local unitID = transports[i]
 		local cargo = cargoOf(unitID, shift)
-		local hasCargo = #cargo > 0 or hasCargoAboard(unitID)
+		local hasCargo = #cargo > 0 or hasCargoAboard(unitID, shift)
 		anyCargo = anyCargo or hasCargo
 		anyClaims = anyClaims or #TransportAPI.GetClaimedUnits(unitID) > 0
 		all[#all + 1] = { unitID = unitID, cargo = cargo, hasCargo = hasCargo }
 	end
-	local fallback = SHOW_FALLBACK_PADS and not anyCargo and not anyClaims
+	local fallback = SHOW_FALLBACK_PADS-- and not anyCargo and not anyClaims
 	local counted = {} ---@type UnloadCandidate[]
 	for i = 1, #all do
 		if all[i].hasCargo or fallback then
@@ -531,15 +739,34 @@ local function chooseTransports(cx, cz, shift)
 	for i = 1, #candidates do
 		local candidate = candidates[i]
 		local unitID = candidate.unitID
-		local padDefID = TransportAPI.GetUnloadPadType(unitID, nil, shift) ---@type integer?
+		local padDefID = unloadPadType(unitID, shift)
 		local ux, _, uz = spGetUnitPosition(unitID)
 		if padDefID and ux then
 			local dist = (ux - cx) * (ux - cx) + (uz - cz) * (uz - cz)
-			chosen[#chosen + 1] = { unitID = unitID, hasCargo = candidate.hasCargo, padDefID = padDefID, dist = dist }
+			-- 1 certain: all of its cargo aboard or flying in; 2 pending: some still to be loaded; 3 nothing known
+			local rank = candidate.hasCargo and 1 or 3
+			for j = 1, #candidate.cargo do
+				if not isBoarded(candidate.cargo[j], unitID) then
+					rank = mathMax(rank, 2)
+					break
+				end
+			end
+			chosen[#chosen + 1] = {
+				unitID = unitID,
+				cargo = candidate.cargo,
+				hasCargo = candidate.hasCargo,
+				padDefID = padDefID,
+				dist = dist,
+				rank = rank,
+			}
 		end
 	end
-	-- big pads claim the inner spots, then the closest transport goes first
+	-- the surer pads first so they take the spots nearest the point; then big pads claim the inner spots, and the
+	-- closest transport goes first
 	table.sort(chosen, function(a, b)
+		if a.rank ~= b.rank then
+			return a.rank < b.rank
+		end
 		local sizeA, sizeB = defHalfX[a.padDefID], defHalfX[b.padDefID]
 		if sizeA ~= sizeB then
 			return sizeA > sizeB
@@ -653,7 +880,7 @@ end
 
 ---@return UnloadPlan
 local function newPlan(cx, cz, shift)
-	return { cx = cx, cz = cz, shift = shift, frame = spGetGameFrame(), pads = {}, failed = {} }
+	return { cx = cx, cz = cz, shift = shift, frame = spGetGameFrame(), pads = {}, failed = {}, cursors = {} }
 end
 
 -- buildings set down like a build order, in their cargo layout turned by the build facing
@@ -757,7 +984,7 @@ local function addNamedPad(p, transportID, passengerID, x, z, reserved, budget)
 	local px, py, pz
 	local hx, hz ---@type number?, number? the pad's own footprint is the room a passenger takes
 	local own = ownUnits(transportID)
-	px, py, pz, budget = findPadSpot(padDefID, x, z, reserved, budget, own, hx, hz, PAD_OVERLAP)
+	px, py, pz, budget = findUnloadSpot(transportID, padDefID, x, z, reserved, budget, own, hx, hz, PAD_OVERLAP)
 	if not (px and py and pz) then
 		p.failed[#p.failed + 1] = { unitID = transportID, padDefID = padDefID, passengerID = passengerID, x = x, z = z }
 		return budget
@@ -770,7 +997,7 @@ local function addNamedPad(p, transportID, passengerID, x, z, reserved, budget)
 		y = py,
 		z = pz,
 		passengerID = passengerID,
-		uncertainty = spGetUnitTransporter(passengerID) ~= transportID and "pending" or nil,
+		uncertainty = not isBoarded(passengerID, transportID) and "pending" or nil,
 		hx = hx,
 		hz = hz,
 		spots = {},
@@ -793,15 +1020,37 @@ local function addNamedPad(p, transportID, passengerID, x, z, reserved, budget)
 	return budget
 end
 
+-- where a transport's cargo lands on its pad; a fallback pad has none
+local function cargoPadSpots(transportID, fallback, x, z)
+	local spots = landingSpots(transportID, fallback and {} or carriedOf(transportID), x, z)
+	return spots
+end
+
 -- a transport's whole cargo on the free pad nearest x, z
 ---@param p UnloadPlan
 local function addCargoPad(p, transportID, padDefID, x, z, reserved, budget)
-	local px, py, pz, left = findPadSpot(padDefID, x, z, reserved, budget)
+	local cargo = cargoOf(transportID, p.shift)
+	local fallback = #cargo == 0 and not hasCargoAboard(transportID, p.shift)
+	local blockers = fallback and withoutQueued(reserved) or reserved
+	local px, py, pz, left = findUnloadSpot(
+		transportID,
+		padDefID,
+		x,
+		z,
+		blockers,
+		budget,
+		nil,
+		nil,
+		nil,
+		nil,
+		p.start,
+		p.cursors,
+		fallback and "fallback" or "cargo"
+	)
 	if px and py and pz then
-		local cargo = cargoOf(transportID, p.shift)
-		local uncertainty = #cargo == 0 and "empty" or nil
+		local uncertainty = fallback and "empty" or nil
 		for i = 1, #cargo do
-			if spGetUnitTransporter(cargo[i]) ~= transportID then
+			if not isBoarded(cargo[i], transportID) then
 				uncertainty = "pending"
 				break
 			end
@@ -814,7 +1063,7 @@ local function addCargoPad(p, transportID, padDefID, x, z, reserved, budget)
 			y = py,
 			z = pz,
 			uncertainty = uncertainty,
-			spots = landingSpots(transportID, spGetUnitIsTransporting(transportID) or {}, px, pz),
+			spots = cargoPadSpots(transportID, fallback, px, pz),
 		}
 		p.pads[#p.pads + 1] = pad
 		reserved[#reserved + 1] = padRect(pad)
@@ -822,6 +1071,38 @@ local function addCargoPad(p, transportID, padDefID, x, z, reserved, budget)
 		p.failed[#p.failed + 1] = { unitID = transportID, padDefID = padDefID, x = x, z = z }
 	end
 	return left
+end
+
+-- what the cargo pads depend on besides the ground: each transport's pad type, cargo and who of it is aboard, and the
+-- pads the selection has queued
+---@param chosen UnloadEntry[]
+---@return string
+local function planSignature(chosen)
+	local parts = {}
+	for i = 1, #chosen do
+		local entry = chosen[i]
+		local cargo = {}
+		for j = 1, #(entry.cargo or {}) do
+			local passengerID = entry.cargo[j]
+			cargo[j] = passengerID .. (isBoarded(passengerID, entry.unitID) and "" or "p")
+		end
+		parts[i] = table.concat({ entry.unitID, entry.padDefID, entry.hasCargo and 1 or 0, table.concat(cargo, ",") }, ":")
+	end
+	table.sort(parts)
+	for i = 1, #queuedPads do
+		local queued = queuedPads[i]
+		parts[#parts + 1] = mathFloor(queued.x) .. "," .. mathFloor(queued.z) .. "," .. queued.padDefID
+	end
+	return table.concat(parts, ";")
+end
+
+-- the pads of the chosen transports from index first on, each on the free pad nearest x, z
+---@param p UnloadPlan
+local function fillCargoPads(p, first, x, z, reserved, budget)
+	local chosen = p.chosen --[[@as UnloadEntry[] ]]
+	for i = first, #chosen do
+		budget = addCargoPad(p, chosen[i].unitID, chosen[i].padDefID, x, z, reserved, budget)
+	end
 end
 
 ---@return UnloadPlan?
@@ -840,10 +1121,58 @@ local function makePlan(cx, cz, shift)
 	if not chosen then
 		return nil
 	end
-	local budget = SEARCH_BUDGET ---@type number
-	for i = 1, #chosen do
-		budget = addCargoPad(result, chosen[i].unitID, chosen[i].padDefID, cx, cz, reserved, budget)
+	result.chosen = chosen
+	result.signature = planSignature(chosen)
+	result.start = snapStart(chosen, cx, cz)
+	fillCargoPads(result, 1, cx, cz, reserved, SEARCH_BUDGET)
+	return result
+end
+
+-- the first pads of an earlier cargo plan carried over, their rects reserved again (no pad of it found no spot, so
+-- pad i belongs to transport i)
+---@param p UnloadPlan
+local function keepStart(p, old, count, reserved)
+	for i = 1, count do
+		p.pads[i] = old.pads[i]
+		reserved[#reserved + 1] = padRect(old.pads[i])
 	end
+end
+
+-- the periodic check of a cargo plan on a still cursor: nothing about the selection changed and every pad still has
+-- its spot, so it stays; from the first pad that lost its spot, the rest is searched again
+---@param old UnloadPlan
+---@return UnloadPlan?
+local function refreshPlan(old, cx, cz, shift)
+	if not old.chosen or not old.signature or #old.failed > 0 then
+		return nil
+	end
+	local chosen = chooseTransports(cx, cz, shift)
+	if not chosen or planSignature(chosen) ~= old.signature then
+		return nil
+	end
+	local reserved = shift and queuedRects() or {}
+	local firstLost ---@type integer?
+	for i = 1, #old.pads do
+		local pad = old.pads[i]
+		local fallback = pad.uncertainty == "empty"
+		local blockers = fallback and withoutQueued(reserved) or reserved
+		local hx, hz = defHalfX[pad.padDefID], defHalfZ[pad.padDefID]
+		if not spotFree(pad.padDefID, pad.x, pad.y, pad.z, 0) or overlaps(pad.x, pad.z, hx, hz, blockers) then
+			firstLost = i
+			break
+		end
+		pad.spots = cargoPadSpots(pad.transportID, fallback, pad.x, pad.z)
+		reserved[#reserved + 1] = padRect(pad)
+	end
+	if not firstLost then
+		old.frame = spGetGameFrame()
+		return old
+	end
+	local result = newPlan(cx, cz, shift)
+	result.chosen, result.signature, result.start = old.chosen, old.signature, old.start
+	reserved = shift and queuedRects() or {}
+	keepStart(result, old, firstLost - 1, reserved)
+	fillCargoPads(result, firstLost, cx, cz, reserved, SEARCH_BUDGET)
 	return result
 end
 
@@ -1062,10 +1391,9 @@ end
 ---@param p UnloadPlan
 ---@param insertAt integer? queue position the drops go in at, the orders behind them kept
 local function issuePlan(p, options, insertAt)
-	if p.place == false then
+	if p.place == false or #p.pads == 0 then
 		return
 	end
-	-- a transport's later drops queue behind its first
 	local given = {} ---@type table<integer, true>
 	local function give(transportID, params)
 		local cmdID = params[4] and CMD_UNLOAD_NAMED or CMD_UNLOAD_ALL
@@ -1085,12 +1413,7 @@ local function issuePlan(p, options, insertAt)
 		give(pad.transportID, { x, y, z, pad.passengerID, p.place and p.facing or nil })
 		rememberIssued(pad, pad.transportID, replacesQueue)
 	end
-	-- no free spot found here: hand the raw point to the gadget, which searches with everything it knows
-	for i = 1, #p.failed do
-		local entry = p.failed[i]
-		local x, z = entry.x or p.cx, entry.z or p.cz
-		give(entry.unitID, { x, spGetGroundHeight(x, z), z, entry.passengerID })
-	end
+	-- a transport that found no spot gets no order: the gadget would not take a drop there either
 	finishDrop()
 end
 
@@ -1141,7 +1464,7 @@ local function dropHere(transportID, passengerID)
 	drop = nil
 	dropPlaced = dropPlaced or armed
 	plan = nil
-	if not p or p.place == false or (#p.pads == 0 and #p.failed == 0) then
+	if not p or p.place == false or #p.pads == 0 then
 		return false
 	end
 	issuePlan(p, 0, front)
@@ -1171,7 +1494,7 @@ local function linePlan(nodes, shift)
 	for i = 1, #loads do
 		local load = loads[i]
 		if #loads > 1 then
-			local padDefID = TransportAPI.GetUnloadPadType(load.unitID, nil, shift) ---@type integer?
+			local padDefID = unloadPadType(load.unitID, shift)
 			if padDefID then
 				budget = addCargoPad(result, load.unitID, padDefID, nodes[i][1], nodes[i][3], reserved, budget)
 			end
@@ -1352,9 +1675,10 @@ function widget:Update()
 		end
 	end
 	-- a click on a blocked spot gives no order and leaves the single drop armed, like a build order would
-	if rearmDrop then
-		rearmDrop = false
-		if drop and mode ~= "active" and armUnload() then
+	if rearmDrop or rearmUnload then
+		local rearm = drop ~= nil or rearmUnload
+		rearmDrop, rearmUnload = false, false
+		if rearm and mode ~= "active" and armUnload() then
 			mode = "active"
 		end
 	end
@@ -1392,16 +1716,18 @@ function widget:Update()
 	local squareX, squareZ = mathFloor(cx / BUILD_SQUARE), mathFloor(cz / BUILD_SQUARE)
 	local radius = areaDrag and mathSqrt((cx - areaDrag.cx) ^ 2 + (cz - areaDrag.cz) ^ 2) or 0
 	local area = areaDrag ~= nil and areaDrag.reach ~= nil and radius > areaDrag.reach
-	if
-		not plan
+	local cursorMoved = not plan
 		or plan.squareX ~= squareX
 		or plan.squareZ ~= squareZ
 		or plan.shift ~= shift
 		or plan.area ~= area
 		or (plan.facing and plan.facing ~= spGetBuildFacing())
-		or spGetGameFrame() - plan.frame >= REPLAN_FRAMES
-	then
-		if areaDrag then
+	local stale = plan ~= nil and spGetGameFrame() - plan.frame >= REPLAN_FRAMES
+	if cursorMoved or stale then
+		local refreshed = not cursorMoved and not areaDrag and refreshPlan(plan --[[@as UnloadPlan]], cx, cz, shift)
+		if refreshed then
+			plan = refreshed
+		elseif areaDrag then
 			-- a circle no wider than what a click covers is the click; a wider one is shown as it will be filled
 			local click = makePlan(areaDrag.cx, areaDrag.cz, shift)
 			areaDrag.reach = planReach(click, areaDrag.cx, areaDrag.cz)
@@ -1453,18 +1779,19 @@ function widget:UnitCommandNotify(unitID, cmdID, params, options)
 	end
 	local shift = options.shift
 	lineReserve = lineReserve or (shift and queuedRects() or {})
-	-- no pad type or no free spot found here: hand the raw point to the gadget, which snaps it with the custom command
+	-- no pad type: hand the raw point to the gadget, which snaps it with the custom command
 	local function rawPoint()
 		spGiveOrderToUnit(unitID, CMD_UNLOAD_ALL, { params[1], params[2], params[3] }, options.coded)
 		return true
 	end
-	local padDefID = TransportAPI.GetUnloadPadType(unitID, nil, shift)
+	local padDefID = unloadPadType(unitID, shift)
 	if not padDefID then
 		return rawPoint()
 	end
-	local x, y, z = findPadSpot(padDefID, params[1], params[3], lineReserve, LINE_BUDGET)
+	local reserve = unloadsNothing(unitID, shift) and withoutQueued(lineReserve) or lineReserve
+	local x, y, z = findUnloadSpot(unitID, padDefID, params[1], params[3], reserve, LINE_BUDGET)
 	if not (x and y and z) then
-		return rawPoint()
+		return true -- nowhere it could unload: no order for this transport
 	end
 	local pad = { padDefID = padDefID, x = x, y = y, z = z }
 	lineReserve[#lineReserve + 1] = padRect(pad)
@@ -1498,7 +1825,7 @@ function widget:CommandNotify(cmdID, params, options)
 		if radius > planReach(click, params[1], params[3]) then
 			local reserved = options.shift and queuedRects() or {}
 			local spread = spreadPlan(params[1], params[3], radius, options.shift, selectedTransports(), reserved)
-			if spread then
+			if spread and #spread.pads > 0 then
 				if press then
 					press.notified = true
 				end
@@ -1526,6 +1853,11 @@ function widget:CommandNotify(cmdID, params, options)
 	end
 	if p.place == false then
 		rearmDrop = drop ~= nil
+		return true
+	end
+	if #p.pads == 0 then
+		rearmUnload = true -- nowhere to unload: no order, and the command stays armed
+		passToOtherTransports(cmdID, params, options)
 		return true
 	end
 	issuePlan(p, options.coded)
