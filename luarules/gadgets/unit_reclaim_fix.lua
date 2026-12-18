@@ -20,6 +20,7 @@ local SetFeatureReclaim = Spring.SetFeatureReclaim
 local GetFeaturePosition = Spring.GetFeaturePosition
 local GetUnitDefID = Spring.GetUnitDefID
 local GetFeatureResources = Spring.GetFeatureResources
+local SetFeatureResources = Spring.SetFeatureResources
 local mathMax = math.max
 
 local accumulateFeatureBuildStep = GG.AccumulateFeatureBuildStep
@@ -82,6 +83,29 @@ function gadget:AllowFeatureBuildStep(builderID, builderTeam, featureID, feature
 	SetFeatureReclaim(featureID, newpercent)
 	accumulateFeatureBuildStep(featureID, -newstep)
 	return true
+end
+
+function gadget:FeaturePreDamaged(featureID, featureDefID, _, damage)
+	if featureListMaxResource[featureDefID] == nil then
+		return damage
+	end
+
+	local featureDef = FeatureDefs[featureDefID]
+	local maxHealth = featureDef.damage
+	if damage <= 0 or not maxHealth or maxHealth <= 0 then
+		return damage
+	end
+
+	local reclaimLeft = select(5, GetFeatureResources(featureID))
+	local newReclaimLeft = mathMax(0, reclaimLeft - damage / maxHealth)
+	SetFeatureResources(
+		featureID,
+		featureDef.metal * newReclaimLeft,
+		featureDef.energy * newReclaimLeft,
+		nil,
+		newReclaimLeft
+	)
+	return damage
 end
 
 -- when a wreck dies and becomes a heap, we need to set the reclaim % of the heap to be equal to its 'parent' wreck
